@@ -41,6 +41,7 @@ baseline_v1/checkpoints/
 *.ckpt
 # Keep the single model the Streamlit app needs to run
 !streamlit_app/assets/best.pt
+!streamlit_app/assets/diffusion/best.pt
 
 # --- Generated data (regenerable via src/encode_data.py) ---
 data/encoded/
@@ -57,6 +58,9 @@ report/*.toc
 report/*.fls
 report/*.fdb_latexmk
 report/*.synctex.gz
+report/assignment4/*.aux
+report/assignment4/*.log
+report/assignment4/*.out
 
 # --- Misc run markers ---
 results/.finished
