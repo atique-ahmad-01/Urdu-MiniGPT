@@ -1,0 +1,475 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage{fontspec}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage[hidelinks]{hyperref}
+\providecommand\UseMathForPositioningText{}  % needed by this bidi version with the current array package
+\usepackage{polyglossia}   % loads bidi, which must come last
+\setmainlanguage{english}
+\setotherlanguage{urdu}
+\setmainfont{Charter}
+\setsansfont{Helvetica Neue}
+\setmonofont[Scale=0.85]{Menlo}
+\newfontfamily\urdufont[Script=Arabic,Scale=0.95]{Noto Nastaliq Urdu}
+\newfontfamily\urdufonttt[Scale=0.85]{Menlo}  % for the mask boxes inside Urdu text
+
+\newcommand{\ur}[1]{\texturdu{#1}}
+\newcommand{\M}{\texttt{[MASK]}}
+\newcommand{\gap}[1]{\colorbox{gray!25}{\footnotesize\texttt{\LR{M×#1}}}}
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+\linespread{1.08}
+\graphicspath{{../../results/diffusion/}}
+\makeatletter
+\newcommand{\tabin}[1]{\@@input tables/#1 }  % plain TeX input, so it works right before \bottomrule
+\makeatother
+\tabin{real_text.tex}
+
+\title{\textbf{Urdu DiffusionLM}\\[0.3em]\large Assignment 4: a masked diffusion language model for Urdu, trained from scratch}
+\author{MSDS25010 \quad\textbar\quad MSDS25025 \quad\textbar\quad MSDS25030 \quad\textbar\quad MSDS25065}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We built a small masked diffusion language model for Urdu, starting from random weights, and compared it with our Assignment 3 MiniGPT. It uses the same corpus, the same split and the same SentencePiece Unigram tokenizer, with one new \M{} token added at the end of the vocabulary. The model is a 4.2M-parameter bidirectional Transformer with a learned timestep embedding. It was trained for 8{,}000 steps with the linear schedule and reached a validation masked-token loss of \textbf{5.13} and a masked-token accuracy of \textbf{13.2\%}, averaged over all noise levels. It can fill gaps using text on both sides, write a missing beginning, and always keeps the tokens a user fixes, which MiniGPT cannot do at all. With 16 denoising steps it writes 64 tokens about \textbf{six times faster} than MiniGPT, because it needs 16 forward passes instead of 64. The price is quality: its text is more repetitive than MiniGPT's, it rarely recovers the exact hidden words, and with no context at all it often falls into one topic and loops.
+\end{abstract}
+
+\section{Pipeline}
+
+We kept everything from Assignment 3 that the brief allows us to keep: the cleaned ALIF news corpus, the same train/validation/test split, our SentencePiece Unigram tokenizer with 2{,}000 tokens, and the encoded token files. What changes is how text is produced. MiniGPT reads left to right and guesses the next token. The diffusion model sees a whole window in which some tokens are replaced by \M, and guesses all the hidden tokens at once. To write new text, it starts from a window of masks and fills it in over several rounds.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.45cm, every node/.style={draw, rounded corners, align=center, font=\small, minimum height=1.0cm, fill=blue!4}]
+\node (a) {Urdu text};
+\node (b) [right=of a] {Token IDs\\$x_0$ [B, L]};
+\node (c) [right=of b] {Random masking\\$m(t)$, $t\sim U\{1..T\}$};
+\node (d) [right=of c] {Bidirectional\\Transformer};
+\node (e) [right=of d] {Logits\\{[B, L, V]}};
+\node (f) [below=0.7cm of d] {Fill some masks,\\keep the rest masked};
+\draw[-Latex] (a) -- (b);
+\draw[-Latex] (b) -- (c);
+\draw[-Latex] (c) -- (d);
+\draw[-Latex] (d) -- (e);
+\draw[-Latex] (e) |- (f);
+\draw[-Latex] (f) -- node[draw=none, fill=none, right, font=\footnotesize] {repeat} (d);
+\end{tikzpicture}
+\caption{Training uses the top row: corrupt, predict, and score only the masked positions. Generation adds the loop at the bottom: predict, keep the best guesses, and run again until no \M{} is left.}
+\end{figure}
+
+The code is in \texttt{diffusion/}. It imports nothing from a diffusion or Transformer library; the model is our Assignment 3 Transformer with the changes described in Section~\ref{sec:model}.
+
+\section{Tokenizer and data}
+
+\textbf{Adding \M.} SentencePiece stores its pieces as a list, and a piece's ID is its position in that list. We loaded our Assignment 3 model file, appended one new piece \M{} of type ``user defined'' at the end, and saved it as \texttt{tokenizer/urdu\_unigram\_mask.model}. The vocabulary grows from 2{,}000 to 2{,}001 and \M{} gets ID \textbf{2000}; IDs 0--1999 are untouched. After reloading the new file from disk we checked that all 2{,}000 old pieces have the same ID as before, and that encoding and then decoding all 81 validation documents gives exactly the same IDs and text with the old and the new tokenizer. Because \M{} is user defined, SentencePiece will also never produce it from normal text.
+
+\textbf{Sequences.} We reuse the encoded files from Assignment 3, so the cleaning (NFC, empty lines removed) and the \texttt{</s>} after each document are the same. Training windows are 128 tokens long. The target is the clean window itself, not shifted: the model has to say what token stands \emph{at} each masked position, not which one comes next. Thirty percent of training windows are cut to a random length between 16 and 127 and padded with \texttt{<pad>}, so the model also learns to work with short inputs. For evaluation we cut the split into non-overlapping windows and pad the last one. \texttt{<unk>}, \texttt{<s>}, \texttt{</s>} and \texttt{<pad>} are \emph{protected}: they are never masked, never counted in the loss and never written by the sampler.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{l >{\raggedleft\arraybackslash}p{0.75\textwidth}}
+\toprule
+Sentence & \ur{پاکستان کرکٹ ٹیم نے میچ جیت لیا۔ کھلاڑیوں نے بہت محنت کی۔} \\
+Pieces (15) & \ur{پاکستان | کرکٹ | ٹیم | نے | میچ | جیت | لیا۔ | کھلاڑی | وں | نے | بہت | محنت | کی | ۔} \texttt{| </s>} \\
+IDs & \texttt{91 452 253 20 337 974 1208 612 15 20 149 1779 6 38 2} \\
+\bottomrule
+\end{tabular}
+
+\medskip
+\begin{tabular}{rl}
+\toprule
+$m$ & Corrupted IDs (\textbf{M} = 2000 = \M) \\
+\midrule
+\tabin{masking_levels.tex}
+\bottomrule
+\end{tabular}
+\caption{One sentence at five masking probabilities. The final \texttt{</s>} (ID 2) is protected and stays even at 100\%. Decoding the 0\% row gives back the original sentence exactly; at 50\% the decoded text is \ur{\gap{1} کرکٹ\gap{1} نے میچ\gap{1}\gap{1}\gap{1}وں\gap{1} بہت محنت\gap{1}۔}, where \gap{1} is one \M}
+\label{tab:tok}
+\end{table}
+
+\section{Forward diffusion}
+
+\textbf{Corruption.} For a clean window $x_0$ we draw a timestep $t$ uniformly from $1,\dots,T$ with $T=100$, one per sequence. Every token that is not protected is then replaced by \M{} on its own with probability $m(t)$, using a fresh random number per position. The function \texttt{corrupt} returns the corrupted window $x_t$, the targets (which are just $x_0$) and a boolean mask that is true where a \M{} was put.
+
+\textbf{Schedules.} We implemented both schedules from the brief:
+\[
+m_\text{lin}(t)=\frac{t}{T}, \qquad m_\text{cos}(t)=1-\cos^2\!\left(\frac{\pi t}{2T}\right).
+\]
+Both start at 0 and end at 1, and both pass 0.5 at $t=50$. The cosine curve is flat at both ends (Figure~\ref{fig:sched}): it spends more timesteps with very few or very many masks and moves quickly through the middle. If $t$ is drawn uniformly, the linear schedule gives every masking level the same share of training, while cosine trains more on nearly clean and nearly empty windows.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.62\textwidth]{schedules.png}
+\caption{Masking probability against timestep for the two schedules.}
+\label{fig:sched}
+\end{figure}
+
+\textbf{Direct sampling versus repeated masking.} We go straight from $x_0$ to $x_t$ in one call: each token is masked with probability $m(t)$, and that is all. The alternative is to apply masking step by step, $x_0 \to x_1 \to \dots \to x_t$, where each step masks a few more of the tokens that are still visible. For masking, both give the same distribution if the per-step rates are chosen so that a token survives all $t$ steps with probability $1-m(t)$. This holds because a \M{} never turns back into a word, so the process has no memory beyond ``masked or not''. Direct sampling is still much better in practice. It costs one random draw per token instead of $t$, any $t$ can be produced at once for each sequence in a batch, and we never have to work out the per-step rates. Repeated masking would also make the number of masks at step $t$ depend on how the steps were applied, which makes the schedule harder to control and to check.
+
+\textbf{Checking the corruption.} We masked all 269 validation windows at each level. The observed fraction is the share of normal tokens that became \M; the 157 protected tokens (87 \texttt{</s>} and 70 \texttt{<pad>}) are not part of it.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{rrrrr}
+\toprule
+Wanted $m$ & Observed & Lowest window & Highest window & Protected tokens changed \\
+\midrule
+\tabin{masking_fractions.tex}
+\bottomrule
+\end{tabular}
+\caption{Observed masking over 34{,}275 validation tokens. The average matches $m$ to within 0.2 points. Single windows vary by roughly $\pm$10 points, which is expected with 128 independent coin flips. No protected token was ever changed.}
+\end{table}
+
+\section{Diffusion Transformer}
+\label{sec:model}
+
+\textbf{Bidirectional attention.} We took the \texttt{SelfAttention} class from Assignment 3 and made two changes. First, we removed the lower-triangular mask that hid future tokens. In its place we only hide \texttt{<pad>} keys, by setting their scores to $-\infty$ before the softmax, so a real token never attends to padding. Second, we added a fixed distance penalty: head $h$ subtracts $|i-j|/2^{h+1}$ from the score between positions $i$ and $j$. Head 1 therefore looks mostly at close neighbours and head 4 has a wide view.
+
+We added the penalty because the plain version did not learn. Our first full run, without it, stayed at a loss of about 6.30 for 1{,}750 steps (Figure~\ref{fig:loss} shows where that level is). A model that only knows how often each token appears reaches this loss without reading any context. We tried several learning rates, a larger batch, two initializations, sinusoidal starting positions and shorter windows, and none of them got below this level within a few hundred steps. We also checked that GPU and CPU gradients agree, so it was not a bug. Our explanation: at the start, every attention head spreads its weight evenly over all 128 tokens. A masked position then receives the average of the whole window, which carries no information about its neighbours. MiniGPT never had this problem, because the causal mask already makes each position see a different set of tokens. The distance penalty gives the model a sense of ``near'' and ``far'' from the first step, and with it the same setup left the plateau within about 750 steps. The penalty is fixed, not learned, and costs no parameters. The learned position embeddings are kept as well.
+
+Figure~\ref{fig:att} shows the attention of the trained model on five tokens, \ur{پاکستان \gap{1} ٹیم نے میچ}, with the second token masked. The matrix is full, not triangular: position 1 puts 0.30 of its attention on position 2, and the masked position 2 puts 0.28 on the token \emph{after} it (\ur{ٹیم}). MiniGPT would have zeros above the diagonal. To show that a later token really reaches an earlier mask, we put the model in evaluation mode (no dropout) and changed only the last token from \ur{میچ} (match) to \ur{حکومت} (government). The prediction at position 2 changed: the probability of \ur{میں} went from 0.052 to 0.080, the top guess \ur{کرکٹ} (cricket) went from 0.489 to 0.493, and the two distributions differ by a total variation of 0.065. In MiniGPT this change would be exactly zero. We also test this in \texttt{tests/test\_diffusion.py}, together with a test that adding padding at the end does not change the output for the real tokens.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.42\textwidth]{attention.png}
+\caption{Attention weights of the last block (mean of the four heads) for \ur{پاکستان \gap{1} ٹیم نے میچ}. Each row sums to 1. Weights above the diagonal are what MiniGPT could not have.}
+\label{fig:att}
+\end{figure}
+
+\textbf{Timestep conditioning.} A learned embedding table of size $(T+1)\times D$ maps $t$ to a vector, which is added to the token and position embeddings at every position of the sequence. The model sees how many \M{} tokens there are anyway, but the timestep tells it directly which \emph{kind} of input it has. At $t=10$ almost everything is visible and each \M{} can be filled from its close neighbours, so the model should trust the context and be sharp. At $t=95$ almost nothing is visible, and the best guess is close to the overall word frequencies. One set of weights has to handle both cases, and the timestep vector lets every layer shift its behaviour depending on the noise level. During generation we pass the $t$ that matches the current share of masks, so the model gets the same signal it saw in training for that amount of noise.
+
+\textbf{The model.} Token embedding + position embedding + timestep embedding, then dropout, then four blocks. Each block is pre-LayerNorm: LayerNorm, bidirectional attention, residual; LayerNorm, MLP ($D \to 4D \to D$ with GELU), residual. A final LayerNorm and a linear layer give a score for each of the 2{,}001 tokens. All weights start random (normal, std 0.02; biases zero); nothing is loaded from MiniGPT. We use only \texttt{nn.Linear}, \texttt{nn.Embedding}, \texttt{nn.LayerNorm}, \texttt{nn.GELU}, \texttt{nn.Dropout} and plain tensor operations.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lll}
+\toprule
+Setting & Value & Note \\
+\midrule
+Context length $L$ & 128 & as in the brief and in MiniGPT \\
+Embedding size $D$ & 256 & brief allows 128--256; same as MiniGPT \\
+Heads / blocks & 4 / 4 & as in the brief (MiniGPT has 6 blocks) \\
+Dropout & 0.1 & as in the brief \\
+Timesteps $T$ & 100 & as in the brief \\
+Vocabulary $V$ & 2{,}001 & 2{,}000 + \M \\
+Parameters & 4{,}242{,}688 & MiniGPT: 5{,}795{,}840 \\
+\bottomrule
+\end{tabular}
+
+\medskip
+\begin{tabular}{lll}
+\toprule
+Step & Shape & Example \\
+\midrule
+corrupted IDs $x_t$, timesteps $t$ & $[B, L]$, $[B]$ & $[32, 128]$, $[32]$ \\
+token + position + timestep embedding & $[B, L, D]$ & $[32, 128, 256]$ \\
+attention scores per head & $[B, 4, L, L]$ & $[32, 4, 128, 128]$ \\
+after 4 blocks and LayerNorm & $[B, L, D]$ & $[32, 128, 256]$ \\
+logits & $[B, L, V]$ & $[32, 128, 2001]$ \\
+\bottomrule
+\end{tabular}
+\caption{Configuration and tensor shapes, measured on a real batch.}
+\end{table}
+
+\textbf{Hardware.} We trained on a 2019 MacBook Pro (Intel Core i7-9750H, AMD Radeon Pro 5300M through PyTorch's \texttt{mps} back end), not on the RTX 5070 Ti we used for Assignment 3. One step at batch size 64 takes about 0.3\,s when the laptop is cool. Under long load it slowed down to a third of its speed because of heat, so the 8{,}000 steps took 70 minutes. We kept every model setting from the brief. We only changed the training batch from 32 to 64 and the learning rate to $10^{-3}$: in our short tests these left the plateau sooner, and a larger batch uses the GPU better.
+
+\section{Training}
+
+\textbf{Corrupted batches.} Each step takes 64 random windows from the training tokens, draws one $t$ per window, masks with the linear schedule and keeps the clean window as the target. The targets are not shifted.
+
+\textbf{Loss.} Cross-entropy is computed only at positions that were masked. Padding and other protected tokens are never masked, so they are never scored. The sum is divided by the number of masked positions in the batch. If a batch has no masked token at all, which can happen when every window draws a very small $t$, we divide by 1 instead of 0, so the loss is 0 with a valid gradient and no NaN. A test checks this.
+
+Visible tokens are left out because their answer is in the input: the model would learn to copy, which is easy and useless, and with few masks those easy positions would swamp the useful signal. This is a \emph{simplified} masked denoising objective. The full masked-diffusion training bound (as in MDLM) weights each sequence's loss by a factor that depends on $t$, roughly $1/m(t)$, so that the loss becomes a proper bound on the log-likelihood. We use a plain average over masked tokens instead, as LLaDA does in practice. That is easier to read, but the number is not a likelihood. In particular it cannot be compared with MiniGPT's perplexity.
+
+\textbf{Validation.} We cut the validation split into 269 windows, corrupted each one twice with a fixed seed (1234), and reuse exactly these masks at every check, so changes in validation loss come from the model and not from the masks. Every 250 steps we score this set and a fixed sample of training windows, and save the checkpoint when validation loss improves.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{llll}
+\toprule
+Setting & Value & Setting & Value \\
+\midrule
+Schedule & linear & Steps & 8{,}000 (no early stop) \\
+Batch size & 64 windows $\times$ 128 & Seed / validation seed & 42 / 1234 \\
+Optimizer & AdamW, weight decay 0.3 & Learning rate & $10^{-3}$, 200 warm-up, cosine to 10\% \\
+Gradient clipping & 1.0 & Training time & 70.4 min \\
+Hardware & Radeon Pro 5300M (\texttt{mps}) & Software & PyTorch 2.2.2, macOS \\
+\bottomrule
+\end{tabular}
+\caption{Training settings. Weight decay and the learning-rate shape are the values we chose for MiniGPT in Assignment 3.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{loss_curve.png}
+\caption{Masked-token loss and accuracy on the fixed validation masks and on a fixed sample of training windows. The curves stay at the word-frequency level (6.3) for about 500 steps, then drop. Validation loss keeps improving slowly to the end; the best checkpoint is at step 7{,}500 with loss \textbf{5.132} and accuracy \textbf{13.2\%}. The training accuracy (17.6\%) is clearly higher, so the model is starting to memorise the small training set, as MiniGPT did.}
+\label{fig:loss}
+\end{figure}
+
+The 13.2\% is an average over all noise levels from $t=1$ to $t=100$. Section~\ref{sec:corruption} splits it by masking level: with a quarter of the tokens hidden the model gets 26\% right, and with everything hidden only 3\%.
+
+\section{Reverse diffusion and generation}
+
+\textbf{Denoising loop.} The sampler takes a sequence in which some positions are \M{} and the rest are given by the user. Let $N$ be the number of masks and $S$ the number of steps. At step $s$ we:
+\begin{enumerate}
+\item compute the current noise level as (masks left)/$L$ and pass the matching timestep $t$ to the model;
+\item get logits for every position and set the scores of \M{}, \texttt{<pad>}, \texttt{<unk>}, \texttt{<s>} and \texttt{</s>} to $-\infty$, so these can never be written as text;
+\item sample a token for every masked position (temperature 0.8, top-$k$ 50) and record the probability the model gave it (its confidence);
+\item keep $\lfloor N(S-s)/S\rfloor$ positions masked and fill the rest. This number falls evenly and is exactly 0 at the last step, so the final step always fills every remaining mask.
+\end{enumerate}
+User tokens are never candidates for masking or writing, so they come out unchanged. We check this with an assertion on every generation and in the tests.
+
+\textbf{Three strategies.} They differ only in step 4, in which positions stay masked:
+\begin{itemize}
+\item \textbf{Random}: a random subset of the newly filled positions goes back to \M. The other guesses are kept for good.
+\item \textbf{Confidence}: the newly filled positions with the lowest confidence go back to \M. The model commits first to the tokens it is surest about.
+\item \textbf{Remasking}: like confidence, but the candidates include \emph{every} generated token, also those kept at earlier steps. A token that looked good early can lose its place when its neighbours become clearer, and gets rewritten later. User tokens are never candidates.
+\end{itemize}
+
+\textbf{Traces.} Tables~\ref{tab:trace-conf}--\ref{tab:trace-remask} follow one sequence of 32 tokens, all masked at the start, through 8 steps with the same seed. Every trace is saved in full (all IDs and all confidences at each step) in \texttt{results/diffusion/traces.json}. The time is measured from the start of generation, after one untimed warm-up call.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\begin{tabular}{rrrrrr >{\raggedleft\arraybackslash}p{0.52\textwidth}}
+\toprule
+Step & $t$ & Masks & Conf. & Revised & ms & Sequence \\
+\midrule
+\tabin{trace_confidence.tex}
+\bottomrule
+\end{tabular}
+\caption{Confidence-based unmasking. ``Conf.'' is the mean confidence of the visible generated tokens; ``Revised'' counts tokens that changed after being kept. The model first writes the safest pieces (\ur{ی}, \ur{کی}, \ur{کے}) and builds the words around them.}
+\label{tab:trace-conf}
+\end{table}
+
+\begin{table}[H]
+\centering
+\footnotesize
+\begin{tabular}{rrrrrr >{\raggedleft\arraybackslash}p{0.52\textwidth}}
+\toprule
+Step & $t$ & Masks & Conf. & Revised & ms & Sequence \\
+\midrule
+\tabin{trace_random.tex}
+\bottomrule
+\end{tabular}
+\caption{Random unmasking. Tokens are kept in random order, many before their neighbours are known, and the result contains broken words (\ur{گاذا}, \ur{کےطف}). Mean confidence stays very low (0.06).}
+\label{tab:trace-random}
+\end{table}
+
+\begin{table}[H]
+\centering
+\footnotesize
+\begin{tabular}{rrrrrr >{\raggedleft\arraybackslash}p{0.52\textwidth}}
+\toprule
+Step & $t$ & Masks & Conf. & Revised & ms & Sequence \\
+\midrule
+\tabin{trace_remask.tex}
+\bottomrule
+\end{tabular}
+\caption{Confidence-based remasking. In steps 2--5 it rewrites 17 tokens that had already been kept, and mean confidence rises to 0.36, three times the other two. The final text is the most readable of the three, although it still drifts into ``buyers'' (\ur{خریداروں}).}
+\label{tab:trace-remask}
+\end{table}
+
+\section{Urdu generation challenges}
+
+All examples use confidence-based unmasking, 16 steps and a fixed seed per example. Masking is done on tokens: a gap of $n$ tokens is $n$ \M{} IDs, shown here as \gap{n}. Prose examples come from the validation set. The course corpus is news and contains no poetry, so for poetry we used four classical couplets (two by Ghalib, one by Mir, one by Iqbal). The script checks that none of their lines appears in the training text. All outputs, including the ones not shown, are in \texttt{results/diffusion/challenges.md}.
+
+\subsection*{Unconditional generation}
+\begin{itemize}\setlength\itemsep{0.2em}
+\tabin{challenge_unconditional.tex}
+\end{itemize}
+\textbf{Failure case.} All three outputs collapse onto one topic, home buyers (\ur{گھریلو خریداروں}), and repeat it. With no context the model has to make every choice itself. The confidence rule then picks the tokens it is surest about, and a topic that is frequent in the training set wins every time. Grammar inside phrases is fine (\ur{کو یقینی بنانے کے لئے}), but the text says nothing. This is the weakest task for the model.
+
+\subsection*{Text infilling}
+\begin{itemize}\setlength\itemsep{0.2em}
+\tabin{challenge_text.tex}
+\end{itemize}
+The filled spans use both sides. In example 3 the gap ends right before \ur{اشٹمی جشن}, and the model closes its own sentence with \ur{انہوں نے} so that the right side can follow. In example 2 it gets the agreement wrong: after the singular \ur{ترجیح بن چکی} it writes \ur{ہیں} instead of \ur{ہے}. None of the 48 hidden tokens is the original, though. In example 1 it produces a sentence about firing and the injured that does not fit the story, and it ends in a broken word \ur{کچر} at the join with the right side. Example 2 repeats \ur{بڑی} four times.
+
+\subsection*{Backward completion}
+\begin{itemize}\setlength\itemsep{0.2em}
+\tabin{challenge_backward.tex}
+\end{itemize}
+MiniGPT cannot do this task, because it only writes after a prompt. The diffusion model writes a beginning that leads into the fixed ending: violence against children before \ur{تشدد اور بندوقوں کے کلچر}, and an official statement before \ur{کے نمائندے ... نے بتایا}. Example 3 has the best local fit: the gap ends in \ur{کو}, which the verb \ur{روک سکتا ہوں} of the ending needs. Repetition is again a problem (\ur{بچوں اور بچوں اور بچیوں}), and only 2 of the 72 hidden tokens are exact.
+
+\subsection*{Constrained generation}
+\begin{itemize}\setlength\itemsep{0.2em}
+\tabin{challenge_constrained.tex}
+\end{itemize}
+Every fixed token is kept, in all three examples and in all 800 fixed tokens of the larger test in Section~\ref{sec:gpt}. The words chosen around the constraints match them: cricket words around \ur{میچ} and \ur{کامیابی حاصل}, and Imran Khan after \ur{وزیر اعظم}. Example 3 shows the main failure: the model repeats the constraint word itself (\ur{پولیس} appears three times and \ur{گرفتار} four times), because they are the most likely tokens in a context that already contains them.
+
+\subsection*{Poetry restoration}
+\begin{itemize}\setlength\itemsep{0.2em}
+\tabin{challenge_poetry.tex}
+\end{itemize}
+This is the hardest task: the model has seen only news. It recovers none of the 15 hidden tokens. The outputs fit the grammar around the gap (\ur{مرے جاتے ہیں، تو پھر بھی کم نکلے}) but ignore metre, rhyme and the poetic register. In couplets 3 and 4 the model also produces non-words at the edges of the gap (\ur{نال کو}, \ur{عشقی}). We include all four as failure cases.
+
+\textbf{Overall.} Context is preserved perfectly, because the sampler cannot change user tokens. Fluency is good over three or four words and weak beyond that. Coherence is the main weakness, and repetition of frequent words is the most common error. The more context the model gets (infilling > backward > unconditional), the better the output.
+
+\section{Controlled experiments}
+
+All experiments use the validation set (7.1--7.4) or the test set (7.5), fixed seeds and the same examples for every setting. Only the named variable changes. 7.2 and 7.4 report the mean over three seeds. For generation quality we use two tasks: \emph{infilling}, where the middle 48 of 96 tokens are hidden in 100 validation windows and scored against the original; and \emph{free writing}, 100 sequences of 64 tokens from all masks. For free writing we report Distinct-1/2 (share of different words and word pairs in each output; low means repetition) and the loss MiniGPT gives the text (lower means MiniGPT finds it more like normal news). Real validation text scores Distinct-1 \realDone, Distinct-2 \realDtwo{} and MiniGPT loss \realGPT.
+
+\subsection{Linear vs cosine schedule}
+
+We trained two new models from the same seed for 2{,}000 steps each, identical except for the schedule, and scored both on the same fixed validation masks at four levels. For each level we pass the timestep that gives that masking probability under the model's own schedule.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrrrr}
+\toprule
+Schedule & Masked & $t$ & Loss & Top-1 \% & Top-5 \% \\
+\midrule
+\tabin{schedule.tex}
+\bottomrule
+\end{tabular}
+\caption{Matched 2{,}000-step pilots (14.6 and 15.1 minutes). Linear is better at every level except 100\%, where both are equal.}
+\end{table}
+
+With this short budget the linear schedule wins clearly: 3.4 points more top-1 at 25\% masking and 2.4 at 50\%. The cosine schedule draws $t$ uniformly too, but because its curve is flat at the ends, about 40\% of its training windows are under 10\% or over 90\% masked (against 20\% for linear). Those teach little: almost nothing to predict, or almost nothing to predict from. With 2{,}000 steps that loss of useful training shows. At 100\% masking the task is the same for both (guess common words), so the numbers match. The validation losses saved during training (5.43 linear, 5.78 cosine) cannot be compared directly, because each model was scored with its own schedule; this table uses the same masks for both. A longer run might narrow the gap, but on this budget linear is the better choice, which supports using it for the main model.
+
+\subsection{Number of reverse steps}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrrrrrrr}
+\toprule
+& \multicolumn{3}{c}{Infilling (vs original)} & \multicolumn{3}{c}{Free writing} & \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Steps & Token acc \% & BLEU & ROUGE-L & Distinct-1 & Distinct-2 & MiniGPT loss & Seconds \\
+\midrule
+\tabin{steps.tex}
+\bottomrule
+\end{tabular}
+\caption{One checkpoint, confidence-based unmasking. Seconds: infilling all 100 windows in one batch.}
+\label{tab:steps}
+\end{table}
+
+More steps make the text smoother but more repetitive. MiniGPT's loss on the free text falls from 4.25 at 4 steps to 2.80 at 32, so the text looks more like ordinary news to MiniGPT. At the same time Distinct-2 falls from 93.8 to 78.3, against 97.9 for real text. Both come from the same cause: with more steps, each step fills fewer tokens and can condition on more of its own earlier choices, so it keeps picking the safe, frequent continuation. With 4 steps, 16 tokens are chosen at once without seeing each other, which gives variety but also clashes between neighbours. Infilling scores barely move (token accuracy about 2\%, ROUGE-L about 11): when 48 tokens in a row are missing, the exact words cannot be recovered at any step count. Time grows with the number of steps, since each step is one forward pass. We use 16 steps as a balance.
+
+\subsection{Corruption level}
+\label{sec:corruption}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{rrrrr}
+\toprule
+Masked & $t$ & Loss & Top-1 \% & Top-5 \% \\
+\midrule
+\tabin{corruption.tex}
+\bottomrule
+\end{tabular}
+\caption{Best checkpoint, one forward pass over all 269 validation windows, with the given share of tokens masked at random (fixed seed). $t$ is the matching timestep.}
+\end{table}
+
+Reconstruction gets steadily worse as more is hidden: from 26.2\% exact tokens at 25\% masking to 2.9\% at 100\%. At 25\% the model is better than MiniGPT's 18.1\% next-token accuracy on validation, which is expected because it sees both sides of each gap. At 100\% the model can only guess frequent tokens. These scattered masks are also much easier than the 48-token gap in Table~\ref{tab:steps}, where the accuracy is only 2\%. One missing word between known words is often clear, while a whole missing sentence is not.
+
+\subsection{Decoding strategy}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrrrrrrr}
+\toprule
+& \multicolumn{3}{c}{Infilling (vs original)} & \multicolumn{3}{c}{Free writing} & \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Strategy & Token acc \% & BLEU & ROUGE-L & Distinct-1 & Distinct-2 & MiniGPT loss & Seconds \\
+\midrule
+\tabin{strategy.tex}
+\bottomrule
+\end{tabular}
+\caption{One checkpoint, 16 steps, same examples and seeds.}
+\end{table}
+
+Random unmasking gives the most varied text (Distinct-2 98.3, close to real text), but MiniGPT gives it a loss of 4.10, so it reads worst: the broken words in Table~\ref{tab:trace-random} are typical. Both confidence strategies make text MiniGPT finds much more natural (3.12 and 3.06) and get slightly more infilled tokens right (1.95\% and 1.90\% against 1.52\%). The cost is repetition: Distinct-2 drops to about 83. Remasking is a little better than plain confidence on MiniGPT loss and on both Distinct scores, because it can fix early mistakes, but the difference is small at 16 steps. All three take about the same time, since they make the same number of forward passes. These runs came last, when the laptop had slowed down from heat: the same 16-step confidence setting took 2.52\,s in Table~\ref{tab:steps} and 8.17\,s here. Times should therefore only be compared within one table.
+
+\subsection{MiniGPT comparison}
+\label{sec:gpt}
+
+For a fair comparison we took 100 windows of 96 tokens from the \emph{test} set. Both models get the first 32 tokens as the prompt and write the next 64; the diffusion model gets them as 64 \M{} after the prompt. Both use temperature 0.8 and top-$k$ 50, and both are blocked from writing special tokens, so both write exactly 64 tokens. Scores are the mean of three seeds. Latency is the time for one prompt at batch size 1, averaged over 10 prompts, on the same machine.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrrr}
+\toprule
+Metric & MiniGPT & DiffusionLM, 16 steps & DiffusionLM, 64 steps \\
+\midrule
+\tabin{comparison.tex}
+\bottomrule
+\end{tabular}
+\caption{Forward completion on 100 test prompts (32 tokens in, 64 out). BLEU-4 and ROUGE-L are computed on words against the real continuation. ``n/a'': MiniGPT cannot fill masks or keep tokens at fixed later positions, because it only writes left to right after a prefix.}
+\label{tab:compare}
+\end{table}
+
+\textbf{Quality.} Neither model reproduces the real continuation: BLEU is 0.6 for both and ROUGE-L is about 10--11, which is what two different but on-topic texts score. Expecting the exact 64 words after a news prompt is not realistic for either model. The clear difference is repetition. MiniGPT's Distinct-2 is 95.7, close to real text (97.9), while the diffusion model's is 85.8 at 16 steps and 76.4 at 64. MiniGPT also finds the diffusion text less natural at 16 steps (3.83 against 3.30 for its own text). At 64 steps the diffusion score drops to 3.36, but this measure favours MiniGPT's own output and also rewards repetition, so we do not read it as a quality win.
+
+\textbf{Speed.} At 16 steps the diffusion model needs 16 forward passes instead of 64, and it is \textbf{5.7 times faster} on the GPU (480 ms against 2{,}737 ms) and \textbf{6.2 times faster} on the CPU, writing 1{,}561 characters per second against 252. At 64 steps the pass count is equal, and so is the speed, roughly: the diffusion model is slightly faster on the CPU (699 against 759\,ms) and slower on the GPU (3{,}689 against 2{,}737\,ms). A diffusion pass is a bit dearer because it always processes all 96 positions, while MiniGPT uses a growing prefix. On this laptop the CPU is faster than the GPU for one sequence at a time, because the GPU spends most of each call on overhead. The speed gain comes from writing many tokens per pass, and it costs quality: Table~\ref{tab:steps} shows what fewer steps do to the text.
+
+\textbf{Training budget.} MiniGPT trained for 5{,}000 steps of 32 windows on an RTX 5070 Ti in 0.9 minutes. The diffusion model trained for 8{,}000 steps of 64 windows on a laptop GPU in 70.4 minutes, so it saw 3.2 times as many windows. It is also smaller (4.2M against 5.8M parameters, 4 blocks against 6). The two training times are not comparable because the hardware differs; in tokens seen, the diffusion model had the larger budget. We do not compare MiniGPT's perplexity with the diffusion model's masked-token loss. They measure different things (next token given the past, versus a masked token given a noisy window), and they are averaged over different positions.
+
+\subsubsection*{Examples}
+\tabin{comparison_examples.tex}
+
+MiniGPT keeps the topic of prompt 1 (cricket) and of prompt 2 (science and health), although the details are invented. The diffusion model stays on cricket in prompt 1 but drifts into government in the 64-step version. In prompt 2 it falls into the same ``buyers'' loop as in unconditional generation. In prompt 3 both models lose the political topic; the diffusion output turns into a chain of \ur{کسی بھی} (``any'').
+
+\section{Discussion}
+
+\textbf{What diffusion does well.} It is the only one of the two models that can use text on both sides of a gap, write a beginning for a given ending, and keep fixed tokens at chosen positions. All of this comes from one trained model with no extra training per task. It also lets us trade quality for speed at generation time just by choosing the number of steps.
+
+\textbf{What it does badly.} Its text repeats more than MiniGPT's, and with little context it falls back on the most frequent topic in the training set. It learns less from each training window, because each window only teaches it about the masked tokens: at 13.2\% average masked accuracy it is still a weak model. Training was also much slower to start: it needed the distance penalty to leave the plateau, which MiniGPT never needed.
+
+\textbf{Limitations.} The training set has only 270k tokens, the same limit as in Assignment 3, and both models overfit it. The poetry test uses only four couplets that we chose ourselves, because the course corpus has no poetry. The schedule result comes from 2{,}000-step pilots and may change with longer training. The reference-based scores (BLEU, ROUGE-L) are very low for both models and should be read only as a rough check that the output is on topic.
+
+\section{Contributions}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{l l >{\raggedright\arraybackslash}p{0.5\textwidth}}
+\toprule
+Member & Role & Work \\
+\midrule
+MSDS25010 & 1 & \texttt{[MASK]} token, sequence windows, corruption and masking schedules (\texttt{mask\_tokenizer.py}, \texttt{data.py}, \texttt{corruption.py}, \texttt{demo\_forward.py}) \\
+MSDS25025 & 2 & Bidirectional attention, timestep embedding, model (\texttt{diffusion\_model.py}), attention and shape checks \\
+MSDS25030 & 3 & Training objective and loop (\texttt{train\_diffusion.py}), reverse diffusion and decoding strategies (\texttt{sampler.py}, \texttt{generate.py}) \\
+MSDS25065 & 4 & Generation challenges, experiments, MiniGPT comparison, integration, README and report (\texttt{challenges.py}, \texttt{experiments.py}, \texttt{compare\_gpt.py}, \texttt{metrics.py}) \\
+\bottomrule
+\end{tabular}
+\caption{Who did what. All four members reviewed the full pipeline.}
+\end{table}
+
+\textbf{Use of AI tools.} Following the instructor's and TA's announcement that any AI tool may be used, we used Claude Code (Anthropic) as a coding assistant for this assignment.
+
+\appendix
+\section{Files and commands}
+
+\begin{tabular}{l >{\raggedright\arraybackslash}p{0.62\textwidth}}
+\toprule
+Item & Where \\
+\midrule
+Tokenizer with \M & \texttt{tokenizer/urdu\_unigram\_mask.model} \\
+Code & \texttt{diffusion/} (Assignment 3 code in \texttt{src/} is unchanged) \\
+Tests & \texttt{tests/test\_diffusion.py} \\
+Best checkpoint and configuration & \texttt{streamlit\_app/assets/diffusion/best.pt} in the repository (config stored inside); training writes \texttt{checkpoints/diffusion/best.pt} \\
+MiniGPT baseline & \texttt{streamlit\_app/assets/best.pt} in the repository \\
+Results, logs, plots & \texttt{results/diffusion/} \\
+This report & \texttt{report/assignment4/Report.pdf} \\
+\bottomrule
+\end{tabular}
+
+The exact commands are in the README. All runs use fixed seeds, so they repeat the numbers in this report on the same hardware.
+
+\end{document}

@@ -1,0 +1,17 @@
+Parameters & 5,795,840 & \multicolumn{2}{c}{4,242,688} \\
+Training time & 0.9 min (RTX 5070 Ti) & \multicolumn{2}{c}{70.4 min (Radeon Pro 5300M)} \\
+\midrule
+BLEU-4 & 0.60 & 0.60 & 0.57 \\
+ROUGE-L & 10.43 & 10.81 & 10.60 \\
+Distinct-1 & 78.8 & 59.0 & 54.0 \\
+Distinct-2 & 95.7 & 85.8 & 76.4 \\
+MiniGPT loss of the output & 3.30 & 3.83 & 3.36 \\
+\midrule
+Forward passes & 64 & 16 & 64 \\
+Latency, GPU (ms) & 2737 & 480 & 3689 \\
+Characters / second, GPU & 66 & 418 & 48 \\
+Latency, CPU (ms) & 759 & 122 & 699 \\
+Characters / second, CPU & 252 & 1561 & 294 \\
+\midrule
+Masked-token accuracy (test) & n/a & \multicolumn{2}{c}{12.28\%} \\
+Constraint satisfaction & n/a & \multicolumn{2}{c}{100\%} \\
