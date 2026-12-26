@@ -1,0 +1,10 @@
+4,242,688 parameters, linear schedule, 2000 steps on mps
+step   250 | train 6.3509 | val 6.3352 | val acc 2.90% | 127s
+step   500 | train 6.2246 | val 6.2029 | val acc 3.61% | 248s
+step   750 | train 5.8929 | val 5.8956 | val acc 5.74% | 380s
+step  1000 | train 5.6217 | val 5.6592 | val acc 7.83% | 494s
+step  1250 | train 5.4802 | val 5.5500 | val acc 8.51% | 589s
+step  1500 | train 5.3905 | val 5.4819 | val acc 9.01% | 677s
+step  1750 | train 5.3336 | val 5.4460 | val acc 9.44% | 774s
+step  2000 | train 5.3056 | val 5.4308 | val acc 9.43% | 878s
+Best val loss 5.4308 at step 2000, 14.6 min

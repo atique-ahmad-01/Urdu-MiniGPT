@@ -1,0 +1,10 @@
+4,242,688 parameters, cosine schedule, 2000 steps on mps
+step   250 | train 6.3483 | val 6.3266 | val acc 2.95% | 83s
+step   500 | train 6.3048 | val 6.2805 | val acc 3.37% | 179s
+step   750 | train 6.2096 | val 6.1929 | val acc 3.54% | 286s
+step  1000 | train 6.1039 | val 6.0944 | val acc 4.30% | 392s
+step  1250 | train 5.9271 | val 5.9432 | val acc 5.13% | 529s
+step  1500 | train 5.8202 | val 5.8447 | val acc 6.13% | 646s
+step  1750 | train 5.7625 | val 5.7937 | val acc 6.64% | 754s
+step  2000 | train 5.7305 | val 5.7756 | val acc 6.85% | 903s
+Best val loss 5.7756 at step 2000, 15.1 min
